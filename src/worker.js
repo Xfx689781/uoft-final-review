@@ -73,7 +73,9 @@ async function handleAI(req, env, ctx) {
     return json({ error: "bad_request" }, 400);
   const tier = ["quick", "default", "complex"].includes(body.tier) ? body.tier : "default";
   const model = { quick: env.MODEL_QUICK, default: env.MODEL_DEFAULT, complex: env.MODEL_COMPLEX }[tier] || env.MODEL_DEFAULT;
-  const maxTokens = tier === "complex" ? 16000 : 10000;
+  // Newer models think before answering, and thinking counts toward this limit.
+  // You only pay for tokens actually used, so a high ceiling costs nothing extra.
+  const maxTokens = tier === "complex" ? 32000 : 24000;
   const useCache = !!body.cache;
   const stream = !!body.stream && !useCache;
 

@@ -505,7 +505,7 @@ async function ask(input,opts={}){
       else if(ev.type==='error'){const er=new Error('stream');er.code=ev.error&&ev.error.type==='overloaded_error'?'rate_limited':'server';throw er}}}
   return{text};
 }
-const errText=e=>e?.code==='ip_limit'?t('errIp'):e?.code==='daily_cap'?t('errCap'):e?.code==='rate_limited'?t('errRate'):t('errNo');
+const errText=e=>e?.code==='ip_limit'?t('errIp'):e?.code==='daily_cap'?t('errCap'):e?.code==='rate_limited'?t('errRate'):e?.code==='server'?t('errNo'):t('err');
 function toast(msg,ms){const el=$('#toast');if(!msg){el.hidden=true;return}el.textContent=msg;el.hidden=false;clearTimeout(toast.h);if(ms)toast.h=setTimeout(()=>el.hidden=true,ms)}
 
 // ---------- translation ----------
@@ -681,7 +681,7 @@ Return ONLY this JSON:
 {"questions":[{"topic":"<the assigned topic>","type":"mc|short|proof|code","marks":4,"stem":"...","code":[],"table":[],"parts":[],"choices":[],"answer":"<mc: index 0-3 as a number; otherwise the final answer in brief>","hint":"<one sentence that does not give the answer away>","solution":["step 1","step 2"],"solutionCode":[]}]}
 For mc, "choices" has exactly 4 items. Other arrays may be empty.${avoid}`;
 }
-const BATCH=5;
+const BATCH=3;
 async function generate(more){
   if(cur.busy)return;if(!cur.sel.size){alertBox(t('pickTopic'));return}
   cur.busy=true;$('#gen').disabled=true;clearInterval(timerId);
@@ -693,9 +693,10 @@ async function generate(more){
   for(let s=0;s<total;s+=BATCH){
     const chunk=slots.slice(s,s+BATCH);
     try{
-      const r=await ask(buildPrompt(chunk,{start:s,total}),{modelTier:cur.diff>=3||cur.type===4||cur.mode===2||c.level>=3?'complex':'default',cache:false,onText:({text})=>{const n=(text.match(/"stem"\s*:/g)||[]).length;sp.textContent=t('writing',Math.min(done+Math.max(n,1),total),total)}});
+      let r,obj;for(let attempt=0;attempt<2;attempt++){r=await ask(buildPrompt(chunk,{start:s,total}),{modelTier:cur.diff>=3||cur.type===4||cur.mode===2||c.level>=3?'complex':'default',cache:false,onText:({text})=>{const n=(text.match(/"stem"\s*:/g)||[]).length;sp.textContent=t('writing',Math.min(done+Math.max(n,1),total),total)}});
       if(cur?.c!==c)return;
-      const obj=parseObj(r.text);const arr=a=>Array.isArray(a)?a.map(String):[];
+      try{obj=parseObj(r.text);if((obj.questions||[]).some(q=>q&&q.stem))break}catch(pe){if(attempt)throw pe}}
+      if(!obj)throw new Error('empty');const arr=a=>Array.isArray(a)?a.map(String):[];
       const qs=(obj.questions||[]).filter(q=>q&&q.stem).slice(0,chunk.length).map((q,i)=>({...q,key:chunk[i],topic:label(chunk[i]),parts:arr(q.parts),choices:arr(q.choices).slice(0,6),code:arr(q.code),solutionCode:arr(q.solutionCode),table:Array.isArray(q.table)&&q.table.every(Array.isArray)?q.table.map(arr):[],solution:Array.isArray(q.solution)?q.solution.map(String):[String(q.solution||'')],st:{}}));
       if(!qs.length)throw new Error('empty');
       const startIdx=cur.qs.length;cur.qs=cur.qs.concat(qs);done+=qs.length;cur.qsLang=k;
