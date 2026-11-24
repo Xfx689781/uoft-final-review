@@ -28,3 +28,6 @@ MODEL_COMPLEX = "claude-opus-5-5"
 DAILY_LIMIT_PER_IP = "25"
 DAILY_LIMIT_TOTAL = "300"
 ANTHROPIC_VERSION = "2026-10-21"
+
+[observability]
+enabled = true
