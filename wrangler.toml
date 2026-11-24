@@ -18,10 +18,10 @@ new_sqlite_classes = ["Limiter"]
 
 [vars]
 # Which Claude model each kind of request uses.
-# quick: answer checking and translation (cheap).
-# default: generating questions.
-# complex: only Challenge questions and the last question of a mock exam.
-# To spend less, set MODEL_COMPLEX to "claude-sonnet-5-5".
+# quick: Warm-up and Final-level questions in 100-200 level courses, answer checking, translation.
+# complex: Hard and Challenge questions, 300-400 level courses, the last mock-exam question,
+#          and a retry whenever a quick-model question fails the page's checks.
+# default: not used for questions at the moment.
 MODEL_QUICK = "claude-haiku-5-5"
 MODEL_DEFAULT = "claude-sonnet-5-5"
 MODEL_COMPLEX = "claude-opus-5-5"

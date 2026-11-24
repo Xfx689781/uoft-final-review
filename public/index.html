@@ -683,6 +683,8 @@ For mc, "choices" has exactly 4 items. Other arrays may be empty.${avoid}`;
 }
 const BATCH=3;
 const arrS=a=>Array.isArray(a)?a.map(String):[];
+// A question is usable if it has a stem and a worked solution, and a multiple-choice question has 4 options and a valid key.
+const validQ=q=>!!(q&&typeof q.stem==='string'&&q.stem.trim()&&((Array.isArray(q.solution)&&q.solution.some(x=>String(x).trim()))||(typeof q.solution==='string'&&q.solution.trim()))&&(q.type!=='mc'||(Array.isArray(q.choices)&&q.choices.length===4&&mcKey(q)>=0&&mcKey(q)<4)));
 const normQ=(q,key)=>({...q,key,topic:label(key),parts:arrS(q.parts),choices:arrS(q.choices).slice(0,6),code:arrS(q.code),solutionCode:arrS(q.solutionCode),table:Array.isArray(q.table)&&q.table.every(Array.isArray)?q.table.map(arrS):[],solution:Array.isArray(q.solution)?q.solution.map(String):[String(q.solution||'')],st:{}});
 async function qid(stem){const b=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(String(stem)));return [...new Uint8Array(b)].slice(0,8).map(x=>x.toString(16).padStart(2,'0')).join('')}
 store.seen=store.seen||{};
@@ -714,14 +716,25 @@ async function generate(more){
         if(pooled.length)show(pooled)}
       if(!need.length)continue;
       const lastOfMock=cur.mode===2&&s+BATCH>=total;
-      const pool=poolOK&&!need.some(x=>x.startsWith('My topics'))?{course:c.code,diff:cur.diff,type:cur.type,lang:k,slots:need}:null;
-      let r,obj;for(let attempt=0;attempt<2;attempt++){r=await ask(buildPrompt(need,{start:s,total}),{modelTier:cur.diff===4||lastOfMock?'complex':'default',pool,onText:({text})=>{const n=(text.match(/"stem"\s*:/g)||[]).length;sp.textContent=t('writing',Math.min(done+Math.max(n,1),total),total)}});
-      if(cur?.c!==c)return;
-      try{obj=parseObj(r.text);if((obj.questions||[]).some(q=>q&&q.stem))break}catch(pe){if(attempt)throw pe}}
-      if(!obj)throw new Error('empty');
-      const qs=(obj.questions||[]).filter(q=>q&&q.stem).slice(0,need.length).map((q,i)=>normQ(q,need[i]));
-      if(!qs.length)throw new Error('empty');
-      show(qs);
+      // Cheap model for basic questions in 100-200 level courses; the strong model for everything
+      // harder, and as a fallback when the cheap model's questions don't pass the checks below.
+      const cheap=c.level<=2&&cur.diff<=2&&!lastOfMock;
+      let remaining=need,gotQs=[];
+      for(let attempt=0;attempt<2&&remaining.length;attempt++){
+        const tier=cheap&&attempt===0?'quick':'complex';
+        const pool=poolOK&&!remaining.some(x=>x.startsWith('My topics'))?{course:c.code,diff:cur.diff,type:cur.type,lang:k,slots:remaining}:null;
+        let r;try{r=await ask(buildPrompt(remaining,{start:s,total}),{modelTier:tier,pool,onText:({text})=>{const n=(text.match(/"stem"\s*:/g)||[]).length;sp.textContent=t('writing',Math.min(done+Math.max(n,1),total),total)}})}
+        catch(e){if(attempt||!cheap)throw e;continue}
+        if(cur?.c!==c)return;
+        let obj=null;try{obj=parseObj(r.text)}catch(pe){if(attempt)throw pe;continue}
+        const raw=(obj.questions||[]).slice(0,remaining.length);
+        const ok=[],missing=[];
+        remaining.forEach((key,i)=>{const q=raw[i];if(validQ(q))ok.push(normQ(q,key));else missing.push(key)});
+        gotQs=gotQs.concat(ok);if(ok.length)show(ok);
+        remaining=missing;
+      }
+      if(!gotQs.length)throw new Error('empty');
+      continue;
     }catch(e){err=e;break}
   }
   st.remove();

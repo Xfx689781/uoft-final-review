@@ -44,6 +44,8 @@ export class Limiter extends DurableObject {
       const ids = (await s.get(`pl:${prefix}|${slot}`)) || [];
       const cand = ids.filter((id) => !seenSet.has(id) && !used.has(id));
       if (!cand.length) { out.push(null); continue; }
+      // Until a topic has 8 different questions, write a fresh one half the time so the bank keeps growing in variety.
+      if (ids.length < 8 && Math.random() < 0.5) { out.push(null); continue; }
       const id = cand[Math.floor(Math.random() * cand.length)];
       used.add(id);
       const q = await s.get(`pq:${id}`);
@@ -95,6 +97,21 @@ function poolPrefix(p) {
   return `${course}|${diff}|${type}|${lang}`;
 }
 const okSlots = (slots) => Array.isArray(slots) && slots.length > 0 && slots.length <= 10 && slots.every((x) => typeof x === "string" && x.length < 300);
+function mcKey(q) {
+  const a = q.answer;
+  if (typeof a === "number") return a;
+  const s = String(a ?? "").trim();
+  if (/^[0-5]$/.test(s)) return +s;
+  const k = "ABCDEF".indexOf(s.toUpperCase()[0]);
+  return k >= 0 && s.length < 3 ? k : -1;
+}
+function validQ(q) {
+  if (!q || typeof q.stem !== "string" || !q.stem.trim()) return false;
+  const sol = Array.isArray(q.solution) ? q.solution.some((x) => String(x).trim()) : typeof q.solution === "string" && q.solution.trim();
+  if (!sol) return false;
+  if (q.type === "mc") { const k = mcKey(q); return Array.isArray(q.choices) && q.choices.length === 4 && k >= 0 && k < 4; }
+  return true;
+}
 async function qid(stem) { return (await sha256(String(stem))).slice(0, 16); }
 // Same repair the page uses: LaTeX backslashes that the model forgot to double.
 function fixJSON(s) {
@@ -137,9 +154,10 @@ async function capturePool(stream, prefix, slots, limiter) {
     }
   } catch { return; }
   if (stop !== "end_turn") return;
-  const qs = parseQuestions(text).filter((q) => q && q.stem && q.solution).slice(0, slots.length);
+  const qs = parseQuestions(text).slice(0, slots.length);
   const items = [];
-  for (let i = 0; i < qs.length; i++) items.push({ slot: slots[i], id: await qid(qs[i].stem), q: qs[i] });
+  // Keep slot order: question i answers slot i. Skip any that would fail the page's checks.
+  for (let i = 0; i < qs.length; i++) if (validQ(qs[i])) items.push({ slot: slots[i], id: await qid(qs[i].stem), q: qs[i] });
   if (items.length) await limiter.poolAdd(prefix, items);
 }
 
