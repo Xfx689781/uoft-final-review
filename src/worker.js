@@ -36,6 +36,32 @@ export class Limiter extends DurableObject {
   async usage(day) {
     return (await this.ctx.storage.get(`all:${day}`)) || 0;
   }
+  // ---- shared question bank ----
+  // pl:<course|diff|type|lang|topic> -> list of question ids; pq:<id> -> the question.
+  async poolTake(prefix, slots, seen) {
+    const s = this.ctx.storage, seenSet = new Set(seen), used = new Set(), out = [];
+    for (const slot of slots) {
+      const ids = (await s.get(`pl:${prefix}|${slot}`)) || [];
+      const cand = ids.filter((id) => !seenSet.has(id) && !used.has(id));
+      if (!cand.length) { out.push(null); continue; }
+      const id = cand[Math.floor(Math.random() * cand.length)];
+      used.add(id);
+      const q = await s.get(`pq:${id}`);
+      out.push(q ? { ...q, slot } : null);
+    }
+    return out;
+  }
+  async poolAdd(prefix, items) {
+    const s = this.ctx.storage;
+    for (const { slot, id, q } of items) {
+      const k = `pl:${prefix}|${slot}`;
+      const ids = (await s.get(k)) || [];
+      if (ids.includes(id)) continue;
+      ids.push(id);
+      if (ids.length > 60) await s.delete(`pq:${ids.shift()}`);
+      await s.put({ [k]: ids, [`pq:${id}`]: q });
+    }
+  }
   async getCache(k) {
     return (await this.ctx.storage.get(`c:${k}`)) ?? null;
   }
@@ -58,6 +84,63 @@ export class Limiter extends DurableObject {
 function today(offsetDays = 0) {
   const d = new Date(Date.now() + offsetDays * 86400000);
   return new Intl.DateTimeFormat("en-CA", { timeZone: "America/Toronto", year: "numeric", month: "2-digit", day: "2-digit" }).format(d);
+}
+
+// ---- shared question bank helpers ----
+function poolPrefix(p) {
+  if (!p || typeof p !== "object") return null;
+  const { course, diff, type, lang } = p;
+  if (!/^[A-Z]{3}\d{3}[HY]\d$/.test(course || "") || ![1, 2, 3, 4].includes(diff) || ![1, 2, 3, 4].includes(type)) return null;
+  if (typeof lang !== "string" || !lang || lang.length > 40) return null;
+  return `${course}|${diff}|${type}|${lang}`;
+}
+const okSlots = (slots) => Array.isArray(slots) && slots.length > 0 && slots.length <= 10 && slots.every((x) => typeof x === "string" && x.length < 300);
+async function qid(stem) { return (await sha256(String(stem))).slice(0, 16); }
+// Same repair the page uses: LaTeX backslashes that the model forgot to double.
+function fixJSON(s) {
+  let o = "";
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (c !== "\\") { o += c; continue; }
+    const n = s[i + 1] || "";
+    if (n === "\\" || n === '"' || n === "/") { o += c + n; i++; continue; }
+    if (n === "u" && /^[0-9a-fA-F]{4}$/.test(s.slice(i + 2, i + 6))) { o += c; continue; }
+    if (/[a-zA-Z]/.test(n)) { const nn = s[i + 2] || ""; if ("nt".includes(n) && !/[a-zA-Z]/.test(nn)) { o += c; continue; } o += "\\\\"; continue; }
+    o += "\\\\";
+  }
+  return o;
+}
+function parseQuestions(text) {
+  const a = text.indexOf("{"), b = text.lastIndexOf("}");
+  if (a < 0 || b < a) return [];
+  const s = text.slice(a, b + 1);
+  for (const f of [() => JSON.parse(fixJSON(s)), () => JSON.parse(s)]) { try { const o = f(); return Array.isArray(o.questions) ? o.questions : []; } catch {} }
+  return [];
+}
+// Reads a copy of the AI stream and saves the finished questions to the shared bank.
+async function capturePool(stream, prefix, slots, limiter) {
+  const reader = stream.getReader(), dec = new TextDecoder();
+  let buf = "", text = "", stop = "";
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let i;
+      while ((i = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
+        if (!line.startsWith("data:")) continue;
+        let ev; try { ev = JSON.parse(line.slice(5)); } catch { continue; }
+        if (ev.type === "content_block_delta" && ev.delta && ev.delta.type === "text_delta") text += ev.delta.text;
+        if (ev.type === "message_delta" && ev.delta) stop = ev.delta.stop_reason || stop;
+      }
+    }
+  } catch { return; }
+  if (stop !== "end_turn") return;
+  const qs = parseQuestions(text).filter((q) => q && q.stem && q.solution).slice(0, slots.length);
+  const items = [];
+  for (let i = 0; i < qs.length; i++) items.push({ slot: slots[i], id: await qid(qs[i].stem), q: qs[i] });
+  if (items.length) await limiter.poolAdd(prefix, items);
 }
 
 async function handleAI(req, env, ctx) {
@@ -103,6 +186,12 @@ async function handleAI(req, env, ctx) {
     const detail = await upstream.text().catch(() => "");
     console.log("Claude API error", upstream.status, detail.slice(0, 500));
     return json({ error: upstream.status === 429 || upstream.status === 529 ? "rate_limited" : "upstream" }, upstream.status === 429 || upstream.status === 529 ? 429 : 502);
+  }
+  const prefix = stream && body.pool ? poolPrefix(body.pool) : null;
+  if (prefix && okSlots(body.pool.slots)) {
+    const [toClient, toPool] = upstream.body.tee();
+    ctx.waitUntil(capturePool(toPool, prefix, body.pool.slots, limiter));
+    return new Response(toClient, { headers: { "content-type": "text/event-stream", "cache-control": "no-store" } });
   }
   if (stream) {
     return new Response(upstream.body, { headers: { "content-type": "text/event-stream", "cache-control": "no-store" } });
@@ -193,6 +282,16 @@ export default {
   async fetch(req, env, ctx) {
     const url = new URL(req.url);
     if (url.pathname === "/api/claude") return handleAI(req, env, ctx);
+    if (url.pathname === "/api/pool/take") {
+      // Free: hands out questions other students already generated, never ones this person has seen.
+      if (req.method !== "POST") return json({ error: "method" }, 405);
+      let b; try { b = await req.json(); } catch { return json({ error: "bad_request" }, 400); }
+      const prefix = poolPrefix(b);
+      if (!prefix || !okSlots(b.slots)) return json({ questions: [] });
+      const seen = Array.isArray(b.seen) ? b.seen.filter((x) => typeof x === "string").slice(-400) : [];
+      const limiter = env.LIMITER.get(env.LIMITER.idFromName("global"));
+      return json({ questions: await limiter.poolTake(prefix, b.slots, seen) });
+    }
     if (url.pathname === "/api/usage") {
       // Requests used today, site-wide. Lets you watch spending without opening the console.
       const limiter = env.LIMITER.get(env.LIMITER.idFromName("global"));

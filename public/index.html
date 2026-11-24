@@ -494,7 +494,7 @@ const doneCount=code=>Object.values(store.stats[code]||{}).reduce((n,v)=>n+v.r+v
 async function ask(input,opts={}){
   const stream=typeof opts.onText==='function';
   let res;
-  try{res=await fetch('/api/claude',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({prompt:input,tier:opts.modelTier||'default',stream,cache:!!opts.cache})})}
+  try{res=await fetch('/api/claude',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({prompt:input,tier:opts.modelTier||'default',stream,cache:!!opts.cache,pool:opts.pool||null})})}
   catch(e){const er=new Error('net');er.code='server';throw er}
   if(!res.ok){let j={};try{j=await res.json()}catch(e){}const er=new Error(j.error||'http');er.code=j.error==='ip_limit'?'ip_limit':j.error==='daily_cap'?'daily_cap':res.status===429?'rate_limited':'server';throw er}
   if(!stream){const j=await res.json();return{text:j.text||''}}
@@ -519,7 +519,7 @@ async function ensureTr(strings){
   const run=async ch=>{const r=await ask(`Translate each string in this JSON array from English into ${L}. They are interface labels, course titles and topic names on an exam-review website for University of Toronto students.
 Rules: translate every string fully and naturally, using the standard technical terms that universities teaching in ${L} use. Keep course codes (like MAT223H1), math notation, chemical formulas, programming keywords and placeholders like {0} exactly as they are. Do not add notes.
 Return ONLY a JSON array of ${ch.length} strings in the same order.
-${JSON.stringify(ch)}`,{modelTier:'default',cache:true});const arr=parseArr(r.text);ch.forEach((s,i)=>{if(typeof arr[i]==='string'&&arr[i].trim())m[s]=arr[i]});save()};
+${JSON.stringify(ch)}`,{modelTier:'quick',cache:true});const arr=parseArr(r.text);ch.forEach((s,i)=>{if(typeof arr[i]==='string'&&arr[i].trim())m[s]=arr[i]});save()};
   const p=(async()=>{for(let i=0;i<chunks.length;i+=3)await Promise.all(chunks.slice(i,i+3).map(run))})().finally(()=>pending.delete(key));
   pending.set(key,p);return p;
 }
@@ -533,7 +533,7 @@ async function translateQs(qs,k){
     const part=qs.slice(i,i+4).map(q=>({stem:q.stem,parts:q.parts,choices:q.choices,answer:typeof q.answer==='number'?q.answer:String(q.answer??''),hint:q.hint,solution:q.solution,table:q.table||[]}));
     const r=await ask(`Rewrite the text of these exam questions in ${qLangText(k)}.
 Keep LaTeX ($...$), numbers, variable names, code identifiers, units and chemical formulas unchanged. Keep the same JSON keys and the same array lengths; a numeric "answer" stays the same number. Double every LaTeX backslash in JSON strings. Return ONLY {"questions":[...]} with ${part.length} items.
-${JSON.stringify({questions:part})}`,{cache:true});
+${JSON.stringify({questions:part})}`,{modelTier:'quick',cache:true});
     const o=parseObj(r.text);(o.questions||[]).forEach((q,j)=>{const d=out[i+j];if(!d||!q)return;for(const f of ['stem','hint'])if(typeof q[f]==='string')d[f]=q[f];for(const f of ['parts','choices','solution','table'])if(Array.isArray(q[f])&&q[f].length===(d[f]||[]).length)d[f]=q[f];if(typeof d.answer!=='number'&&q.answer!=null)d.answer=String(q.answer)});
   }
   return out;
@@ -675,33 +675,53 @@ Difficulty: ${diff}${mockTxt}
 Types: ${types[cur.type]}.
 Language: ${qLangText(qLangKey())}.
 Use clean numbers. No question may need a picture. Marks like a real final: 2-4 for multiple choice, 5-12 for longer questions, 10-15 for a challenge question.
-Solve every question yourself before writing it. Double-check every answer and every multiple-choice key. For hard and challenge questions, verify each step; if you cannot write a complete, correct solution, replace the question with one you can.
+Keep solutions concise, like a TA's marking scheme: the key steps and results, no repetition. Solve every question yourself before writing it. Double-check every answer and every multiple-choice key. For hard and challenge questions, verify each step; if you cannot write a complete, correct solution, replace the question with one you can.
 Formatting: LaTeX with $...$ inline and $$...$$ display. In JSON strings, double every LaTeX backslash (\\\\frac). Never use \\n inside strings: sub-parts go in "parts", solution steps in "solution", code or software output in "code" / "solutionCode" as arrays of lines (indent with spaces), data tables in "table" as an array of rows with the header row first. Inline code goes in backticks.
 Return ONLY this JSON:
 {"questions":[{"topic":"<the assigned topic>","type":"mc|short|proof|code","marks":4,"stem":"...","code":[],"table":[],"parts":[],"choices":[],"answer":"<mc: index 0-3 as a number; otherwise the final answer in brief>","hint":"<one sentence that does not give the answer away>","solution":["step 1","step 2"],"solutionCode":[]}]}
 For mc, "choices" has exactly 4 items. Other arrays may be empty.${avoid}`;
 }
 const BATCH=3;
+const arrS=a=>Array.isArray(a)?a.map(String):[];
+const normQ=(q,key)=>({...q,key,topic:label(key),parts:arrS(q.parts),choices:arrS(q.choices).slice(0,6),code:arrS(q.code),solutionCode:arrS(q.solutionCode),table:Array.isArray(q.table)&&q.table.every(Array.isArray)?q.table.map(arrS):[],solution:Array.isArray(q.solution)?q.solution.map(String):[String(q.solution||'')],st:{}});
+async function qid(stem){const b=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(String(stem)));return [...new Uint8Array(b)].slice(0,8).map(x=>x.toString(16).padStart(2,'0')).join('')}
+store.seen=store.seen||{};
+async function markSeen(code,qs){const s=new Set(store.seen[code]||[]);for(const q of qs)s.add(await qid(q.stem));store.seen[code]=[...s].slice(-400);save()}
+// Shared question bank: questions other students already generated for the same course, topic,
+// difficulty, type and language are reused for free; only the missing ones are sent to the AI.
+async function takeFromPool(c,chunk,k){
+  try{const r=await fetch('/api/pool/take',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({course:c.code,diff:cur.diff,type:cur.type,lang:k,slots:chunk,seen:store.seen[c.code]||[]})});if(!r.ok)return[];const j=await r.json();return Array.isArray(j.questions)?j.questions:[]}catch(e){return[]}
+}
 async function generate(more){
   if(cur.busy)return;if(!cur.sel.size){alertBox(t('pickTopic'));return}
   cur.busy=true;$('#gen').disabled=true;clearInterval(timerId);
   if(!more){cur.qs=[];cur.submitted=false;cur.start=0;cur.qsLang=qLangKey()}
   const c=cur.c,slots=planSlots(cur.n),total=slots.length,mock=cur.mode===2&&!more,k=qLangKey();
+  const poolOK=!cur.notes.trim()&&cur.mode!==2;
   const bk=$('#booklet');const st=document.createElement('div');st.className='status';st.innerHTML=`<svg class="pen" viewBox="0 0 40 40" aria-hidden="true"><path d="M6 26 L15 34 L34 8"/></svg><span>${esc(t('thinking'))}</span>`;
   if(!more)bk.innerHTML='';else bk.querySelector('.more')?.remove();bk.appendChild(st);
   const sp=st.querySelector('span');let done=0,err=null;
+  const show=qs=>{const startIdx=cur.qs.length;cur.qs=cur.qs.concat(qs);done+=qs.length;cur.qsLang=k;
+    store.sets[c.code]={qs:cur.qs.map(q=>({...q,st:{}})).slice(-40),lang:k,at:Date.now()};save();markSeen(c.code,qs);
+    if(!mock){if(!bk.querySelector('.qs'))renderBooklet();else appendQs(startIdx);bk.querySelector('.more')?.remove();if(done<total)bk.appendChild(st)}};
   for(let s=0;s<total;s+=BATCH){
     const chunk=slots.slice(s,s+BATCH);
     try{
-      let r,obj;for(let attempt=0;attempt<2;attempt++){r=await ask(buildPrompt(chunk,{start:s,total}),{modelTier:cur.diff>=3||cur.type===4||cur.mode===2||c.level>=3?'complex':'default',cache:false,onText:({text})=>{const n=(text.match(/"stem"\s*:/g)||[]).length;sp.textContent=t('writing',Math.min(done+Math.max(n,1),total),total)}});
+      let need=chunk;
+      if(poolOK){const got=await takeFromPool(c,chunk.filter(x=>!x.startsWith('My topics')),k);if(cur?.c!==c)return;
+        const pooled=[];need=[];const avail=[...got];
+        for(const key of chunk){const i=avail.findIndex(q=>q&&q.slot===key&&q.stem);if(i>=0){pooled.push(normQ(avail[i],key));avail.splice(i,1)}else need.push(key)}
+        if(pooled.length)show(pooled)}
+      if(!need.length)continue;
+      const lastOfMock=cur.mode===2&&s+BATCH>=total;
+      const pool=poolOK&&!need.some(x=>x.startsWith('My topics'))?{course:c.code,diff:cur.diff,type:cur.type,lang:k,slots:need}:null;
+      let r,obj;for(let attempt=0;attempt<2;attempt++){r=await ask(buildPrompt(need,{start:s,total}),{modelTier:cur.diff===4||lastOfMock?'complex':'default',pool,onText:({text})=>{const n=(text.match(/"stem"\s*:/g)||[]).length;sp.textContent=t('writing',Math.min(done+Math.max(n,1),total),total)}});
       if(cur?.c!==c)return;
       try{obj=parseObj(r.text);if((obj.questions||[]).some(q=>q&&q.stem))break}catch(pe){if(attempt)throw pe}}
-      if(!obj)throw new Error('empty');const arr=a=>Array.isArray(a)?a.map(String):[];
-      const qs=(obj.questions||[]).filter(q=>q&&q.stem).slice(0,chunk.length).map((q,i)=>({...q,key:chunk[i],topic:label(chunk[i]),parts:arr(q.parts),choices:arr(q.choices).slice(0,6),code:arr(q.code),solutionCode:arr(q.solutionCode),table:Array.isArray(q.table)&&q.table.every(Array.isArray)?q.table.map(arr):[],solution:Array.isArray(q.solution)?q.solution.map(String):[String(q.solution||'')],st:{}}));
+      if(!obj)throw new Error('empty');
+      const qs=(obj.questions||[]).filter(q=>q&&q.stem).slice(0,need.length).map((q,i)=>normQ(q,need[i]));
       if(!qs.length)throw new Error('empty');
-      const startIdx=cur.qs.length;cur.qs=cur.qs.concat(qs);done+=qs.length;cur.qsLang=k;
-      store.sets[c.code]={qs:cur.qs.map(q=>({...q,st:{}})).slice(-40),lang:k,at:Date.now()};save();
-      if(!mock){if(!bk.querySelector('.qs'))renderBooklet();else appendQs(startIdx);if(s+BATCH<total){bk.querySelector('.more')?.remove();bk.appendChild(st)}}
+      show(qs);
     }catch(e){err=e;break}
   }
   st.remove();
@@ -780,7 +800,7 @@ Student's answer:
 
 Mark this like a fair U of T TA. The reference may itself be wrong: if the student is right and the reference is wrong, say so and mark them correct. ${cur.c.subject==='cs'?'For code, accept any correct approach; check edge cases and syntax that would break it.':'Give credit for a correct method even with a small slip.'} Write the feedback in ${lang.en}. Use $...$ for math and backticks for code; double backslashes in JSON. Return ONLY JSON: {"verdict":"correct|partial|incorrect","score":"<x>/${q.marks}","feedback":"<2-5 sentences: what is right, the first mistake, how to fix it>"}`;
   try{
-    const r=await ask(prompt,{cache:false});
+    const r=await ask(prompt,{modelTier:'quick',cache:false});
     let o;try{o=parseObj(r.text)}catch(e){o={feedback:r.text}}
     const v=['correct','partial','incorrect'].includes(o.verdict)?o.verdict:'';
     fb.innerHTML=`<div class="reveal"><div class="verdict ${v}">${esc(v?t({correct:'vCorrect',partial:'vPartial',incorrect:'vIncorrect'}[v]):'')} ${esc(o.score||'')}</div><div>${fmt(o.feedback)}</div></div>`;typeset(fb);
