@@ -97,8 +97,8 @@ function poolPrefix(p) {
   if (![1, 2, 3].includes(fmt)) return null;
   if (!/^[A-Z]{3}\d{3}[HY]\d$/.test(course || "") || ![1, 2, 3, 4].includes(diff) || ![1, 2, 3, 4].includes(type)) return null;
   if (typeof lang !== "string" || !lang || lang.length > 40) return null;
-  // v2: questions written after the per-course style notes were added; older ones are no longer served.
-  return `v2|${course}|${diff}|${type}|f${fmt}|${lang}`;
+  // v3: bumped whenever the style notes change, so older questions are no longer served.
+  return `v3|${course}|${diff}|${type}|f${fmt}|${lang}`;
 }
 const okSlots = (slots) => Array.isArray(slots) && slots.length > 0 && slots.length <= 10 && slots.every((x) => typeof x === "string" && x.length < 300);
 function mcKey(q) {
